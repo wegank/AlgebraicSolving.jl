@@ -37,3 +37,24 @@ end
     # Genuine errors are not mistaken for unlucky points.
     @test_throws ErrorException cuyt_lee(R, t -> error("genuine error"))
 end
+
+@testset "Interpolation -> Cuyt-Lee (simplex backtracking)" begin
+    R, (a, b, c) = polynomial_ring(QQ, [:a, :b, :c])
+    f = (1 + a + b * c + c^2) // (1 + a^2 + b^2 + c^2)
+
+    function bb(t)
+        x, y, z = t
+        # The first slice accepts c = 1, then fails on three consecutive
+        # directions. Its accepted sample must be discarded with the slice.
+        if x == y && any(k -> z == k * x, 2:4)
+            throw(Interpolation.UnluckyPointError("unlucky direction"))
+        end
+        return evaluate(f, t)
+    end
+
+    for nr_thrds in (1, 4)
+        @test Interpolation.cuyt_lee_shifted(R, bb; retry=3, nr_thrds=nr_thrds) == f
+        g = (a - b) // (1 + c^2)
+        @test Interpolation.cuyt_lee_shifted(R, t -> evaluate(g, t); nr_thrds=nr_thrds) == g
+    end
+end

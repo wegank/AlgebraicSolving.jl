@@ -116,6 +116,101 @@ function newton(
 end
 
 @doc Markdown.doc"""
+    newton(R::QQMPolyRing, x::Vector{Vector{ZZRingElem}}, y::Vector{QQFieldElem}, d::Int)
+
+Compute the multivariate polynomial corresponding to the given points `x` and values `y` of total degree at most `d` using Newton's interpolation formula.
+
+**Note**
+
+The points in `x` should form a simplex grid of size `binomial(n + D, n)`, where `D >= d` is the grid degree and `n` is the number of variables after any fixed leading coordinates.
+The points should be ordered such that the first varying variable changes the slowest and the last variable changes the fastest.
+Recursively, the slices of a grid of degree `D` have degrees `D, D-1, ..., 0` in the remaining variables.
+For example, for `D = d = 1`, the points should be ordered as `[[0, 0], [0, 1], [1, 0]]`.
+
+# Arguments
+- `R::QQMPolyRing` is the multivariate polynomial ring over the rationals.
+- `x::Vector{Vector{ZZRingElem}}` gives the points at which the polynomial is evaluated. Each point is a vector of integers represented as `ZZRingElem`.
+- `y::Vector{QQFieldElem}` gives the values of the polynomial at the points `x`.
+- `d::Int` is the maximum total degree of the interpolating polynomial.
+
+# Example
+```jldoctest
+julia> using AlgebraicSolving
+
+julia> using AlgebraicSolving.Interpolation
+
+julia> R, _ = polynomial_ring(QQ, ["a", "b"]);
+
+julia> x = Vector{ZZRingElem}[[0, 0], [0, 1], [1, 0]];
+
+julia> y = QQFieldElem[0, 3, 2];
+
+julia> d = 1;
+
+julia> f = newton(R, x, y, d)
+2*a + 3*b
+```
+
+**Note**: This is an internal function.
+"""
+function newton(
+    R::QQMPolyRing,
+    x::Vector{Vector{ZZRingElem}},
+    y::Vector{QQFieldElem},
+    d::Int
+)::QQMPolyRingElem
+    @assert d >= 0
+    @assert length(x) == length(y) > 0
+    if d == 0 || length(x) == 1
+        return R(first(y))
+    end
+
+    # A simplex can occupy only the trailing coordinates of the ring.
+    axis = findfirst(i -> first(x)[i] != last(x)[i], 1:nvars(R))
+    @assert axis !== nothing
+    n = nvars(R) - axis + 1
+    grid_degree = d
+    while binomial(grid_degree + n, n) < length(x)
+        grid_degree += 1
+    end
+    @assert binomial(grid_degree + n, n) == length(x)
+    return _newton_simplex(R, x, y, axis, grid_degree, d)
+end
+
+# The jth slice has grid degree grid_degree - j in the remaining
+# coordinates. The interpolation may only need the first degree + 1 slices.
+function _newton_simplex(
+    R::QQMPolyRing,
+    points::AbstractVector{Vector{ZZRingElem}},
+    values::Vector{QQFieldElem},
+    axis::Int,
+    grid_degree::Int,
+    degree::Int
+)::QQMPolyRingElem
+    t = nvars(R)
+    if axis > t
+        return R(only(values))
+    end
+    polynomial = zero(R)
+    factor = one(R)
+    variable = gens(R)[axis]
+    start = 1
+    for j in 0:degree
+        count = binomial(t - axis + grid_degree - j, t - axis)
+        rows = start:(start + count - 1)
+        point = points[start]
+        scale = evaluate(factor, point)
+        residuals = [(values[k] - evaluate(polynomial, points[k])) / scale for k in rows]
+        correction = _newton_simplex(R, view(points, rows), residuals,
+            axis + 1, grid_degree - j, degree - j)
+        polynomial += factor * correction
+        factor *= variable - point[axis]
+        start += count
+    end
+    return polynomial
+end
+
+@doc Markdown.doc"""
     newton(R::QQMPolyRing, bb::Function, d::Vector{Int}; <keyword arguments>)
 
 Compute the multivariate polynomial corresponding to the black box function `bb` of degrees at most `d` using Newton's interpolation formula.

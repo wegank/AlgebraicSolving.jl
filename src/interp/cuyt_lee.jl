@@ -87,7 +87,7 @@ end
     cuyt_lee_shifted(R::QQMPolyRing, bb::Function; <keyword arguments>)
 
 Compute the multivariate rational function corresponding to the black box function `bb` using Cuyt and Lee's interpolation algorithm.
-This function assumes that a random shift has already been applied to the input of the black box function, and does not perform any retries if the interpolation fails.
+This function assumes that a random shift has already been applied to the input of the black box function. It samples directions recursively using a total-degree simplex and retries unsuccessful directions within each prefix.
 
 **Note**: This is an internal function. For a user-facing function that automatically applies random shifts, see `cuyt_lee`.
 """
@@ -100,87 +100,123 @@ function cuyt_lee_shifted(
     desc::String="Multivariate rational interpolation"
 )::FracFieldElem{QQMPolyRingElem}
     # https://arxiv.org/pdf/1608.01902
-    t = length(gens(R))
+    t = nvars(R)
     if t == 0
-        return R(bb(Vector{QQFieldElem}())) // one(R)
+        return R(bb(QQFieldElem[])) // one(R)
     end
     R_z, _ = polynomial_ring(QQ, :z)
     d_den, d_num = _estimate_total_degree(R, bb; retry=retry, show_progress=show_progress)
-    d = [0; fill(max(d_den, d_num), t - 1)...]
-    x = Vector{Vector{ZZRingElem}}()
-    coeffs_den = []
-    coeffs_num = []
-    data_lock = ReentrantLock()
-    prog = ProgressBar(total=prod(d .+ 1); desc=desc, enabled=show_progress)
+    grid_degree = max(d_den, d_num)
+    expected = binomial(grid_degree + t - 1, t - 1)
+    max_attempts = retry * (t + 1) * expected
+    attempts = Threads.Atomic{Int}(0)
+    x = Vector{ZZRingElem}[]
+    coeffs_den = Vector{QQFieldElem}[]
+    coeffs_num = Vector{QQFieldElem}[]
+    prog = ProgressBar(total=expected; desc=desc, enabled=show_progress)
     update!(prog, 0)
-    function populate(cur::Vector{ZZRingElem}, dim::Int; num_threads::Int=1, offset=1)::Bool
-        if dim > t
-            f = nothing
-            try
-                f = thiele(R_z, k -> bb(k .* cur); retry=retry, show_progress=show_progress, offset=offset)
+
+    function populate!(
+        x::Vector{Vector{ZZRingElem}},
+        coeffs_den::Vector{Vector{QQFieldElem}},
+        coeffs_num::Vector{Vector{QQFieldElem}},
+        prefix::Vector{ZZRingElem},
+        axis::Int,
+        degree::Int,
+        offset::Int;
+        workers::Int=1
+    )::Bool
+        if axis > t
+            Threads.atomic_add!(attempts, 1) < max_attempts || return false
+            f = try
+                thiele(R_z, z -> bb(z .* prefix); retry=retry, show_progress=show_progress, offset=offset)
             catch e
-                if isa(e, ThieleError)
-                    return false
-                else
-                    rethrow(e)
-                end
+                e isa ThieleError && return false
+                rethrow()
             end
-            if degree(denominator(f)) != d_den || degree(numerator(f)) != d_num
+            p, q = numerator(f), denominator(f)
+            if Nemo.degree(p) != d_num || Nemo.degree(q) != d_den
                 return false
             end
-            c = constant_coefficient(denominator(f))
-            if c == 0
-                return false
-            end
-            lock(data_lock) do
-                push!(x, copy(cur))
-                push!(coeffs_den, collect(coefficients(denominator(f))) ./ c)
-                push!(coeffs_num, collect(coefficients(numerator(f))) ./ c)
-                update!(prog, length(x))
-            end
+            scale = constant_coefficient(q)
+            iszero(scale) && return false
+            push!(x, prefix)
+            push!(coeffs_den, collect(coefficients(q)) ./ scale)
+            push!(coeffs_num, collect(coefficients(p)) ./ scale)
             return true
         end
-        total = Atomic(0)
-        failures = Atomic(0)
-        i = 1
-        while total.x < d[dim] + 1
-            num_threads_chunk = min(num_threads, d[dim] + 1 - total.x)
-            Threads.@threads for j in 0:num_threads_chunk-1
-                if populate([cur; ZZ(i + j)], dim + 1; num_threads=1, offset=max(offset, j + 1))
-                    @atomic total.x += 1
-                    @atomic failures.x = 0
+
+        start = length(x)
+        candidate = 1
+        remaining = degree
+        failures = 0
+        while remaining >= 0
+            batch = min(workers, remaining + 1)
+            if batch == 1
+                if populate!(x, coeffs_den, coeffs_num, [prefix; ZZ(candidate)],
+                    axis + 1, remaining, offset)
+                    remaining -= 1
+                    failures = 0
                 else
-                    @atomic failures.x += 1
+                    failures += 1
+                end
+                candidate += 1
+            else
+                slices = [(empty(x), empty(coeffs_den), empty(coeffs_num)) for _ in 1:batch]
+                accepted = fill(false, batch)
+                Threads.@threads for j in 1:batch
+                    accepted[j] = populate!(slices[j]..., [prefix; ZZ(candidate + j - 1)],
+                        axis + 1, remaining - j + 1, j)
+                end
+                for j in 1:batch
+                    candidate += 1
+                    if !accepted[j]
+                        # Later slices were tested with too small a degree budget.
+                        failures += 1
+                        break
+                    end
+                    slice_x, slice_den, slice_num = slices[j]
+                    append!(x, slice_x)
+                    append!(coeffs_den, slice_den)
+                    append!(coeffs_num, slice_num)
+                    remaining -= 1
+                    failures = 0
                 end
             end
-            i += num_threads_chunk
-            if failures.x >= retry
+            if axis == 2
+                update!(prog, length(x))
+            end
+            if remaining >= 0 && (failures >= retry || attempts[] >= max_attempts)
+                resize!(x, start)
+                resize!(coeffs_den, start)
+                resize!(coeffs_num, start)
                 return false
             end
         end
         return true
     end
-    res = populate([ZZ(1)], 2; num_threads=nr_thrds)
-    if !res
+
+    try
+        workers = clamp(nr_thrds, 1, Threads.nthreads())
+        if !populate!(x, coeffs_den, coeffs_num, [ZZ(1)], 2, grid_degree, 1; workers=workers)
+            throw(CuytLeeError("Failed to collect enough directions for simplex interpolation."))
+        end
+        @assert length(x) == length(coeffs_den) == length(coeffs_num) == expected
+        update!(prog, expected)
+    finally
         finish!(prog)
-        throw(CuytLeeError("Failed to collect enough data points for interpolation. This could happen if the black box function is singular at zero, or if the expected total degree is incorrect."))
     end
-    perm = sortperm(x)
-    x = x[perm]
-    coeffs_den = coeffs_den[perm]
-    coeffs_num = coeffs_num[perm]
-    # We interpolate the denominator and numerator separately
+
     den = zero(R)
     num = zero(R)
     for i in 0:d_den
-        y = [coeffs_den[j][i+1] for j in 1:length(x)]
-        den += _homogenize(newton(R, x, y, d), i)
+        y = [c[i+1] for c in coeffs_den]
+        den += _homogenize(newton(R, x, y, i), i)
     end
     for i in 0:d_num
-        y = [coeffs_num[j][i+1] for j in 1:length(x)]
-        num += _homogenize(newton(R, x, y, d), i)
+        y = [c[i+1] for c in coeffs_num]
+        num += _homogenize(newton(R, x, y, i), i)
     end
-    finish!(prog)
     return num // den
 end
 
