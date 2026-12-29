@@ -14,3 +14,13 @@ end
 
     @test AlgebraicSolving.Interpolation.discriminant(f, 2) == x^2 - 10 * x + 1
 end
+
+@testset "Interpolation -> Projection in the middle variable" begin
+    R, (x, y, z) = polynomial_ring(QQ, [:x, :y, :z])
+    f = (x - z) * y + z / 2
+
+    # The leading coefficient vanishes at x = z, so those points must be skipped.
+    @test AlgebraicSolving.Interpolation.resultant(f, y + x, 2) == (x - z) * x - z / 2
+    @test AlgebraicSolving.Interpolation.resultant(f, x - z, 2) == x - z
+    @test AlgebraicSolving.Interpolation.discriminant((x - z) * y^2 + z / 2, 2) == -2z * (x - z)
+end
